@@ -1,0 +1,25 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ${K8S_SERVICE}
+  namespace: ${K8S_NAMESPACE}
+  labels:
+    app: ${K8S_SERVICE}
+  annotations:
+    nginx.ingress.kubernetes.io/rewrite-target: /
+    nginx.ingress.kubernetes.io/health-check-path: ${HEALTH_CHECK_PATH}
+    nginx.ingress.kubernetes.io/health-check-interval: "30"
+    nginx.ingress.kubernetes.io/health-check-timeout: "10"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: ${K8S_SERVICE}.${K8S_NAMESPACE}.svc.cluster.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: ${K8S_SERVICE}
+                port:
+                  number: ${SERVICE_PORT}

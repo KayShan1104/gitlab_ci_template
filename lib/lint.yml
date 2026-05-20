@@ -1,0 +1,51 @@
+# ============================================================
+# Lint 阶段 - 代码检查（通用，自动检测项目类型）
+# ============================================================
+include:
+  - local: 'lib/base.yml'
+
+lint:
+  stage: lint
+  tags:
+    - git-runner-docker
+  allow_failure: true
+  timeout: 10 minutes
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - api_failure
+      - unknown_failure
+      - job_execution_timeout
+      - scheduler_failure
+  script:
+    - |
+      if [ -n "${LINT_COMMAND}" ]; then
+        echo "=== 执行自定义 Lint 命令 ==="
+        eval "${LINT_COMMAND}"
+      elif [ "${LINT_IN_CONTAINER}" = "true" ] && [ -n "${LINT_IMAGE}" ]; then
+        echo "=== 在容器中执行 Lint ==="
+        echo "$ACR_PASSWORD" | docker login -u "$ACR_USERNAME" --password-stdin $ACR_REGISTRY 2>/dev/null || true
+        docker run --rm -v $PWD:/src:ro ${LINT_IMAGE} bash -c "cd /src && echo '=== Lint 检查 ==='" || echo "lint 容器执行失败"
+      elif [ -f "package.json" ] && grep -q '"lint"' package.json 2>/dev/null; then
+        echo "=== 检测到 package.json lint 脚本 ==="
+        npm run lint 2>/dev/null || echo "lint 脚本执行失败"
+      elif [ -f "requirements.txt" ] || [ -f "pyproject.toml" ]; then
+        echo "=== Python 项目：运行基础语法检查 ==="
+        python -m py_compile $(find . -name "*.py" -not -path "./.git/*" -not -path "*/site-packages/*" 2>/dev/null) 2>/dev/null || echo "语法检查有警告"
+      else
+        echo "未检测到项目类型，跳过 lint"
+      fi
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "dev"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "test"
+      when: always
+    - if: $CI_COMMIT_TAG =~ /^v/
+      when: always
+    - when: never

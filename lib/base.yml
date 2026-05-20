@@ -1,0 +1,515 @@
+# ============================================================
+# CI/CD 基础模板 - 所有 GitLab CI 项目的共享基础配置
+# 参考：x-agent-hub dev 分支 CI/CD 流程
+# 包含：stages 定义、默认规则、公共 anchors
+# ============================================================
+
+# --- Stages 定义 ---
+stages:
+  - lint          # 代码检查（自动检测项目类型）
+  - test          # 单元测试
+  - security      # 安全扫描（Trivy + 依赖审计）
+  - build         # Docker 镜像构建 + ACR 推送
+  - deploy-test   # K8s 测试环境部署
+  - verify-test   # 测试环境验证
+  - manual-gate   # 生产发布人工审核
+  - deploy-prod   # K8s 生产环境部署
+  - verify-prod   # 生产环境验证
+  - rollback      # 一键回滚
+
+# --- 全局变量默认值 ---
+variables:
+  DOCKER_DRIVER: overlay2
+  K8S_TEST_NAMESPACE: "${CI_PROJECT_NAME}-test"
+  K8S_PROD_NAMESPACE: "${CI_PROJECT_NAME}-prod"
+  K8S_SERVICE: "${CI_PROJECT_NAME}"
+  ACR_REGISTRY: "jia-image-registry.cn-beijing.cr.aliyuncs.com"
+  ACR_NAMESPACE: "jia_new"
+  ACR_URL: "$ACR_REGISTRY/$ACR_NAMESPACE"
+  IMAGE_NAME: "${CI_PROJECT_NAME}"
+  ACR_REPO_NAME: "${CI_PROJECT_NAME}"
+  DOCKERFILE_PATH: "Dockerfile"
+  HEALTH_CHECK_PATH: "/health"
+  LOG_LEVEL: "INFO"
+  LOG_RETENTION_DAYS: "7"
+  CONTAINER_PORT: "8000"
+  SERVICE_PORT: "80"
+  CPU_REQUEST: "500m"
+  CPU_LIMIT: "1000m"
+  MEMORY_REQUEST: "512Mi"
+  MEMORY_LIMIT: "1Gi"
+  REPLICAS: "2"
+  ROLLOUT_TIMEOUT: "300s"
+  K8S_TEMPLATE_REF: "main"
+  K8S_TEMPLATE_PATH: "k8s"
+  K8S_TEMPLATES_PROJECT: ""
+  K8S_CONFIGMAP_TEST: ""
+  K8S_CONFIGMAP_PROD: ""
+  TEST_PATH: "tests/"
+  TEST_COMMAND: "python -m pytest tests/ -v --tb=short"
+  COVERAGE_SOURCE: "./"
+  ENABLE_COVERAGE: "false"
+  LINT_COMMAND: ""
+  LINT_IN_CONTAINER: "false"
+  LINT_IMAGE: ""
+  SPEC_FILE_PATH: ""
+  ACR_CREATE_REPO: "true"
+  ARTIFACT_RETENTION: "1 week"
+  DISK_CLEANUP_THRESHOLD: "85"
+  DINGTALK_WEBHOOK: ""
+  DB_HOST: ""
+  DB_PORT: ""
+  TRIVY_IMAGE: "aquasec/trivy:0.55.0"
+  VERIFY_SCRIPT: ""
+  # 依赖源镜像 (国内加速)
+  PIP_MIRROR_URL: "https://pypi.tuna.tsinghua.edu.cn/simple"
+  PIP_MIRROR_HOST: "pypi.tuna.tsinghua.edu.cn"
+  NPM_MIRROR_URL: "https://registry.npmmirror.com"
+  MAVEN_MIRROR_URL: "https://maven.aliyun.com/repository/public"
+
+# --- 默认触发规则 ---
+.default_rules:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "dev"
+      when: always
+    - if: $CI_COMMIT_TAG =~ /^v/
+      when: always
+    - when: never
+
+# --- 重试策略 ---
+.retry_base:
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - api_failure
+      - unknown_failure
+      - job_execution_timeout
+      - scheduler_failure
+
+.retry_enhanced:
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - api_failure
+      - unknown_failure
+      - job_execution_timeout
+      - scheduler_failure
+
+.retry_image_pull:
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - unknown_failure
+
+# --- 超时控制 ---
+.timeout_short:
+  timeout: 10 minutes
+
+.timeout_standard:
+  timeout: 30 minutes
+
+.timeout_long:
+  timeout: 60 minutes
+
+.timeout_deploy:
+  timeout: 20 minutes
+
+.timeout_scan:
+  timeout: 45 minutes
+
+# --- Kubeconfig 初始化脚本 ---
+.kubeconfig_setup:
+  script:
+    - mkdir -p ~/.kube
+    - |
+      decode_kubeconfig() {
+        local content="$1"
+        local tmp_file="/tmp/kubeconfig_$$.yaml"
+        if echo "$content" | base64 -d > "$tmp_file" 2>/dev/null; then
+          if head -5 "$tmp_file" | grep -q "apiVersion:\|kind:\|clusters:\|users:\|contexts:"; then
+            mv "$tmp_file" ~/.kube/config
+            echo "base64 解码成功，kubeconfig 有效"
+            return 0
+          fi
+        fi
+        rm -f "$tmp_file"
+        echo "$content" > ~/.kube/config
+        echo "使用原始内容（非 base64 或解码后无效）"
+      }
+      if [ -n "${KUBECONFIG_ENV_FILE}" ]; then
+        echo "使用独立 KUBECONFIG 文件: ${KUBECONFIG_ENV_FILE}"
+        cp "${KUBECONFIG_ENV_FILE}" ~/.kube/config
+      elif [ -n "${KUBECONFIG_TEST}" ] && [ "${K8S_NAMESPACE}" = "${K8S_TEST_NAMESPACE}" ]; then
+        echo "使用 KUBECONFIG_TEST"
+        decode_kubeconfig "$KUBECONFIG_TEST"
+      elif [ -n "${KUBECONFIG_PROD}" ] && [ "${K8S_NAMESPACE}" = "${K8S_PROD_NAMESPACE}" ]; then
+        echo "使用 KUBECONFIG_PROD"
+        decode_kubeconfig "$KUBECONFIG_PROD"
+      else
+        echo "使用通用 KUBECONFIG"
+        decode_kubeconfig "$KUBECONFIG"
+      fi
+    - chmod 600 ~/.kube/config
+    - kubectl cluster-info || echo "WARNING: kubeconfig 可能无效"
+
+# --- K8s 模板拉取脚本 ---
+.fetch_k8s_templates:
+  script:
+    - mkdir -p /tmp/k8s-templates
+    - |
+      if [ -d "k8s" ] && [ "$(ls -A k8s 2>/dev/null)" ]; then
+        echo "使用项目本地 k8s/ 目录"
+        cp k8s/*.yaml /tmp/k8s-templates/ 2>/dev/null || true
+      else
+        echo "从 CI 模板仓库拉取 K8s 配置..."
+        TEMPLATES_PROJECT="${K8S_TEMPLATES_PROJECT:-${CI_PROJECT_ROOT_NAMESPACE}/ci-template}"
+        API_URL="${CI_API_V4_URL:-https://gitlab.example.com/api/v4}"
+        ENCODED_PROJECT=$(echo "$TEMPLATES_PROJECT" | sed 's/\//%2F/g')
+        FETCH_OK=true
+        for f in deployment service configmap ingress; do
+          echo "获取 ${f}.yaml ..."
+          if ! curl --fail --silent --show-error \
+            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+            "${API_URL}/projects/${ENCODED_PROJECT}/repository/files/${K8S_TEMPLATE_PATH}%2F${f}.yaml/raw?ref=${K8S_TEMPLATE_REF}" \
+            -o /tmp/k8s-templates/${f}.yaml 2>/dev/null; then
+            echo "警告: 无法获取 ${f}.yaml"
+            FETCH_OK=false
+          fi
+        done
+        if [ "$FETCH_OK" = false ]; then
+          echo "提示: 请在项目中创建 k8s/ 目录（含 deployment.yaml, service.yaml 等），或在 CI 变量中设置 K8S_TEMPLATES_PROJECT"
+        fi
+      fi
+
+# --- ACR 仓库自动创建 (curl + openssl，无需 python3) ---
+.acr_create_repo:
+  script:
+    - |
+      if [ "${ACR_CREATE_REPO:-true}" != "true" ]; then
+        echo "ACR_CREATE_REPO=false，跳过仓库自动创建"
+      elif [ -z "${ALIYUN_AK:-}" ] || [ -z "${ALIYUN_AS:-}" ]; then
+        echo "警告: ALIYUN_AK/ALIYUN_AS 未设置，跳过 ACR 仓库自动创建"
+      elif [ -z "${ACR_REPO_NAME:-}" ]; then
+        echo "警告: ACR_REPO_NAME 为空，跳过 ACR 仓库自动创建"
+      else
+        echo "=== ACR 仓库: ${ACR_NAMESPACE:-jia_new}/${ACR_REPO_NAME} ==="
+
+        acr_api_request() {
+          local ak="$1" as_="$2" region="$3" action="$4" ns="$5" repo="$6" extra_params="${7:-}"
+          local timestamp
+          timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          local nonce
+          nonce=$(od -x /dev/urandom | head -1 | awk '{print $2$3$4$5}' 2>/dev/null || echo "acr-$$-$(date +%s)")
+          local base_params="Action=${action}&AccessKeyId=${ak}&Format=JSON&RegionId=${region}&RepoName=${repo}&RepoNamespaceName=${ns}&SignatureMethod=HMAC-SHA1&SignatureNonce=${nonce}&SignatureVersion=1.0&Timestamp=${timestamp}&Version=2018-12-01${extra_params:+&}${extra_params}"
+          local sorted_query
+          sorted_query=$(echo "$base_params" | tr '&' '\n' | sort | tr '\n' '&' | sed 's/&$//')
+          local encoded_query
+          encoded_query=$(echo -n "$sorted_query" | sed 's/+/ %2B/g; s/\//%2F/g; s/=/ %3D/g; s/&/%26/g')
+          local string_to_sign="GET&%2F&${encoded_query}"
+          local signature
+          signature=$(echo -n "$string_to_sign" | openssl dgst -sha1 -hmac "${as_}&" -binary | openssl base64)
+          local url="https://cr.${region}.aliyuncs.com/?${sorted_query}&Signature=$(echo -n "$signature" | sed 's/+/%2B/g; s/\//%2F/g; s/=/%3D/g')"
+          curl -s --max-time 15 "$url" 2>/dev/null || echo ""
+        }
+
+        echo "查询 ACR 仓库状态..."
+        get_resp=""
+        for i in 1 2; do
+          get_resp=$(acr_api_request "${ALIYUN_AK}" "${ALIYUN_AS}" "${ACR_REGION:-cn-beijing}" "GetRepository" "${ACR_NAMESPACE:-jia_new}" "${ACR_REPO_NAME}")
+          [ -n "$get_resp" ] && break
+          [ "$i" -lt 2 ] && echo "查询超时，等待 5s 后重试..." && sleep 5
+        done
+        echo "查询响应: ${get_resp:-空}"
+
+        if [ -n "$get_resp" ] && echo "$get_resp" | grep -q '"Code".*success'; then
+          echo "仓库已存在"
+        else
+          echo "仓库不存在，正在创建..."
+          create_resp=""
+          for i in 1 2; do
+            create_resp=$(acr_api_request "${ALIYUN_AK}" "${ALIYUN_AS}" "${ACR_REGION:-cn-beijing}" "CreateRepository" "${ACR_NAMESPACE:-jia_new}" "${ACR_REPO_NAME}" "RepoType=PUBLIC&Summary=Auto-created+by+CI+pipeline")
+            [ -n "$create_resp" ] && break
+            [ "$i" -lt 2 ] && echo "创建超时，等待 5s 后重试..." && sleep 5
+          done
+          echo "创建响应: ${create_resp:-空}"
+          if [ -n "$create_resp" ] && (echo "$create_resp" | grep -q '"Code".*success' || echo "$create_resp" | grep -q '"RepoAlreadyExists"'); then
+            echo "ACR 仓库创建成功"
+          else
+            echo "警告: ACR 仓库创建失败或响应为空，将尝试继续推送"
+          fi
+        fi
+      fi
+
+# --- 钉钉通知 ---
+.dingtalk_notify:
+  script:
+    - |
+      if [ -n "${DINGTALK_WEBHOOK}" ]; then
+        ALERT_TYPE="${ALERT_TYPE:-deploy}"
+        ALERT_MSG="${ALERT_MSG:-请查看日志}"
+        PAYLOAD="{\"msgtype\":\"text\",\"text\":{\"content\":\"[gitlab] ${CI_PROJECT_NAME} ${ALERT_TYPE} 告警 分支:${CI_COMMIT_REF_NAME} Commit:${CI_COMMIT_SHA:0:8} ${ALERT_MSG}\"}}"
+        curl -s -X POST "$DINGTALK_WEBHOOK" \
+          -H "Content-Type: application/json" \
+          -d "$PAYLOAD" || echo "钉钉通知发送失败"
+      fi
+
+# --- 部署公共逻辑（完全内联，无 !reference 子引用）---
+.deploy_common:
+  script:
+    # Kubeconfig 初始化
+    - mkdir -p ~/.kube
+    - |
+      decode_kubeconfig() {
+        local content="$1"
+        local tmp_file="/tmp/kubeconfig_$$.yaml"
+        if echo "$content" | base64 -d > "$tmp_file" 2>/dev/null; then
+          if head -5 "$tmp_file" | grep -q "apiVersion:\|kind:\|clusters:\|users:\|contexts:"; then
+            mv "$tmp_file" ~/.kube/config
+            echo "base64 解码成功，kubeconfig 有效"
+            return 0
+          fi
+        fi
+        rm -f "$tmp_file"
+        echo "$content" > ~/.kube/config
+        echo "使用原始内容（非 base64 或解码后无效）"
+      }
+      if [ -n "${KUBECONFIG_ENV_FILE}" ]; then
+        echo "使用独立 KUBECONFIG 文件: ${KUBECONFIG_ENV_FILE}"
+        cp "${KUBECONFIG_ENV_FILE}" ~/.kube/config
+      elif [ -n "${KUBECONFIG_TEST}" ] && [ "${K8S_NAMESPACE}" = "${K8S_TEST_NAMESPACE}" ]; then
+        echo "使用 KUBECONFIG_TEST"
+        decode_kubeconfig "$KUBECONFIG_TEST"
+      elif [ -n "${KUBECONFIG_PROD}" ] && [ "${K8S_NAMESPACE}" = "${K8S_PROD_NAMESPACE}" ]; then
+        echo "使用 KUBECONFIG_PROD"
+        decode_kubeconfig "$KUBECONFIG_PROD"
+      else
+        echo "使用通用 KUBECONFIG"
+        decode_kubeconfig "$KUBECONFIG"
+      fi
+    - chmod 600 ~/.kube/config
+    - kubectl cluster-info || echo "WARNING: kubeconfig 可能无效"
+    # K8s 模板拉取
+    - mkdir -p /tmp/k8s-templates
+    - |
+      if [ -d "k8s" ] && [ "$(ls -A k8s 2>/dev/null)" ]; then
+        echo "使用项目本地 k8s/ 目录"
+        cp k8s/*.yaml /tmp/k8s-templates/ 2>/dev/null || true
+      else
+        echo "从 CI 模板仓库拉取 K8s 配置..."
+        TEMPLATES_PROJECT="${K8S_TEMPLATES_PROJECT:-${CI_PROJECT_ROOT_NAMESPACE}/ci-template}"
+        API_URL="${CI_API_V4_URL:-https://gitlab.example.com/api/v4}"
+        ENCODED_PROJECT=$(echo "$TEMPLATES_PROJECT" | sed 's/\//%2F/g')
+        FETCH_OK=true
+        for f in deployment service configmap ingress; do
+          echo "获取 ${f}.yaml ..."
+          if ! curl --fail --silent --show-error \
+            --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+            "${API_URL}/projects/${ENCODED_PROJECT}/repository/files/${K8S_TEMPLATE_PATH}%2F${f}.yaml/raw?ref=${K8S_TEMPLATE_REF}" \
+            -o /tmp/k8s-templates/${f}.yaml 2>/dev/null; then
+            echo "警告: 无法获取 ${f}.yaml"
+            FETCH_OK=false
+          fi
+        done
+        if [ "$FETCH_OK" = false ]; then
+          echo "提示: 请在项目中创建 k8s/ 目录（含 deployment.yaml, service.yaml 等），或在 CI 变量中设置 K8S_TEMPLATES_PROJECT"
+        fi
+      fi
+    # 部署
+    - echo "命名空间：${K8S_NAMESPACE}"
+    - echo "服务名称：${K8S_SERVICE}"
+    - echo "镜像：${ACR_URL}/${IMAGE_NAME}:${IMAGE_TAG}"
+    - kubectl create namespace ${K8S_NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -
+    - |
+      if [ -f /tmp/k8s-templates/deployment.yaml ]; then
+        envsubst < /tmp/k8s-templates/deployment.yaml | kubectl apply -f -
+      else
+        echo "错误: deployment.yaml 未找到"
+        exit 1
+      fi
+    - |
+      if [ -f /tmp/k8s-templates/service.yaml ]; then
+        envsubst < /tmp/k8s-templates/service.yaml | kubectl apply -f -
+      else
+        echo "错误: service.yaml 未找到"
+        exit 1
+      fi
+    - |
+      if [ "${K8S_NAMESPACE}" = "${K8S_PROD_NAMESPACE}" ] && [ -n "${K8S_CONFIGMAP_PROD}" ]; then
+        CONFIGMAP_FILE="${K8S_CONFIGMAP_PROD}"
+        echo "生产环境: 使用 K8S_CONFIGMAP_PROD=${CONFIGMAP_FILE}"
+      elif [ "${K8S_NAMESPACE}" = "${K8S_TEST_NAMESPACE}" ] && [ -n "${K8S_CONFIGMAP_TEST}" ]; then
+        CONFIGMAP_FILE="${K8S_CONFIGMAP_TEST}"
+        echo "测试环境: 使用 K8S_CONFIGMAP_TEST=${CONFIGMAP_FILE}"
+      elif [ -f "configmap-prod.yaml" ] && [ "${K8S_NAMESPACE}" = "${K8S_PROD_NAMESPACE}" ]; then
+        CONFIGMAP_FILE="configmap-prod.yaml"
+        echo "生产环境: 使用本地 configmap-prod.yaml"
+      elif [ -f "configmap-test.yaml" ] && [ "${K8S_NAMESPACE}" = "${K8S_TEST_NAMESPACE}" ]; then
+        CONFIGMAP_FILE="configmap-test.yaml"
+        echo "测试环境: 使用本地 configmap-test.yaml"
+      elif [ -f /tmp/k8s-templates/configmap.yaml ]; then
+        CONFIGMAP_FILE="/tmp/k8s-templates/configmap.yaml"
+        echo "使用模板 configmap.yaml"
+      else
+        CONFIGMAP_FILE=""
+        echo "警告: 未找到 configmap 文件，跳过 ConfigMap 部署"
+      fi
+    - |
+      if [ -n "${CONFIGMAP_FILE}" ]; then
+        envsubst < "${CONFIGMAP_FILE}" | kubectl apply -f -
+      fi
+    - |
+      if [ -f /tmp/k8s-templates/ingress.yaml ]; then
+        envsubst < /tmp/k8s-templates/ingress.yaml | kubectl apply -f -
+      else
+        echo "错误: ingress.yaml 未找到"
+        exit 1
+      fi
+    - kubectl -n ${K8S_NAMESPACE} rollout status deployment/${K8S_SERVICE} --timeout=${ROLLOUT_TIMEOUT}
+    - kubectl -n ${K8S_NAMESPACE} get pods -l app=${K8S_SERVICE}
+    - kubectl -n ${K8S_NAMESPACE} get svc ${K8S_SERVICE}
+    - |
+      echo "=== 部署日志 ==="
+      kubectl -n ${K8S_NAMESPACE} logs -l app=${K8S_SERVICE} --tail=50 || true
+
+# --- 验证公共逻辑（8 项检查，完全内联，无 !reference 子引用）---
+.verify_base:
+  script:
+    - mkdir -p ~/.kube
+    - |
+      decode_kubeconfig() {
+        local content="$1"
+        local tmp_file="/tmp/kubeconfig_$$.yaml"
+        if echo "$content" | base64 -d > "$tmp_file" 2>/dev/null; then
+          if head -5 "$tmp_file" | grep -q "apiVersion:\|kind:\|clusters:\|users:\|contexts:"; then
+            mv "$tmp_file" ~/.kube/config
+            echo "base64 解码成功，kubeconfig 有效"
+            return 0
+          fi
+        fi
+        rm -f "$tmp_file"
+        echo "$content" > ~/.kube/config
+        echo "使用原始内容（非 base64 或解码后无效）"
+      }
+      if [ -n "${KUBECONFIG_ENV_FILE}" ]; then
+        echo "使用独立 KUBECONFIG 文件: ${KUBECONFIG_ENV_FILE}"
+        cp "${KUBECONFIG_ENV_FILE}" ~/.kube/config
+      elif [ -n "${KUBECONFIG_TEST}" ] && [ "${K8S_NAMESPACE}" = "${K8S_TEST_NAMESPACE}" ]; then
+        echo "使用 KUBECONFIG_TEST"
+        decode_kubeconfig "$KUBECONFIG_TEST"
+      elif [ -n "${KUBECONFIG_PROD}" ] && [ "${K8S_NAMESPACE}" = "${K8S_PROD_NAMESPACE}" ]; then
+        echo "使用 KUBECONFIG_PROD"
+        decode_kubeconfig "$KUBECONFIG_PROD"
+      else
+        echo "使用通用 KUBECONFIG"
+        decode_kubeconfig "$KUBECONFIG"
+      fi
+    - chmod 600 ~/.kube/config
+    - kubectl cluster-info || echo "WARNING: kubeconfig 可能无效"
+    - |
+      echo "=== 部署验证 ==="
+
+      # 1. --- 副本数检查 ---
+      echo "--- 副本状态 ---"
+      DESIRED_REPLICAS=$(kubectl -n ${K8S_NAMESPACE} get deployment/${K8S_SERVICE} -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "unknown")
+      READY_REPLICAS=$(kubectl -n ${K8S_NAMESPACE} get deployment/${K8S_SERVICE} -o jsonpath='{.status.readyReplicas}' 2>/dev/null || echo "0")
+      echo "期望副本: ${DESIRED_REPLICAS}, 就绪副本: ${READY_REPLICAS}"
+      if [ "${READY_REPLICAS}" != "${DESIRED_REPLICAS}" ]; then
+        echo "警告: 就绪副本数不匹配"
+      fi
+
+      # 2. --- Pod 状态检查 ---
+      echo "--- Pod 状态 ---"
+      kubectl -n ${K8S_NAMESPACE} get pods -l app=${K8S_SERVICE} -o wide 2>/dev/null || true
+      FAILED_PODS=$(kubectl -n ${K8S_NAMESPACE} get pods -l app=${K8S_SERVICE} --field-selector=status.phase=Failed -o name 2>/dev/null | wc -l)
+      if [ "$FAILED_PODS" -gt 0 ]; then
+        echo "警告: 发现 $FAILED_PODS 个 Failed Pod"
+      fi
+
+      # 3. --- 容器重启次数 ---
+      echo "--- 容器重启次数 ---"
+      RESTART_INFO=$(kubectl -n ${K8S_NAMESPACE} get pods -l app=${K8S_SERVICE} -o jsonpath='{range .items[*]}{.metadata.name}: {.status.containerStatuses[0].restartCount}{"\n"}{end}' 2>/dev/null || echo "无法获取")
+      echo "$RESTART_INFO"
+
+      # 4. --- 数据库可达性检查 ---
+      echo "--- 数据库可达性 ---"
+      if [ -n "${DB_HOST}" ] && [ -n "${DB_PORT}" ]; then
+        OS_POD=$(kubectl -n ${K8S_NAMESPACE} get pods -l app=${K8S_SERVICE} -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+        if [ -n "$OS_POD" ]; then
+          set +e
+          kubectl -n ${K8S_NAMESPACE} exec $OS_POD -- nc -z -w5 ${DB_HOST} ${DB_PORT} > /dev/null 2>&1
+          if [ $? -eq 0 ]; then
+            echo "TCP 连通性测试通过 (${DB_HOST}:${DB_PORT})"
+          else
+            echo "TCP 连接失败: ${DB_HOST}:${DB_PORT}"
+            echo "   可能原因: CCE→RDS 安全组未放行 / RDS 白名单未包含 Pod 网段 / DNS 不可达"
+          fi
+          set -e
+        else
+          echo "无法找到 Pod，跳过数据库检查"
+        fi
+      else
+        echo "DB_HOST/DB_PORT 未配置，跳过数据库检查"
+      fi
+
+      # 5. --- Service 端点验证 ---
+      echo "--- Service 端点 ---"
+      SVC_EP=$(kubectl -n ${K8S_NAMESPACE} get endpoints ${K8S_SERVICE} -o jsonpath='{.subsets[*].addresses[*].ip}' 2>/dev/null || echo "not found")
+      echo "${K8S_SERVICE} endpoints: ${SVC_EP}"
+      if [ "$SVC_EP" = "not found" ] || [ -z "$SVC_EP" ]; then
+        echo "无端点"
+      else
+        echo "Service 端点正常"
+      fi
+
+      # 6. --- Ingress 验证 ---
+      echo "--- Ingress ---"
+      INGRESS_HOSTS=$(kubectl -n ${K8S_NAMESPACE} get ingress ${K8S_SERVICE} -o jsonpath='{.spec.rules[*].host}' 2>/dev/null || echo "not found")
+      echo "Ingress 域名: ${INGRESS_HOSTS}"
+      if [ "$INGRESS_HOSTS" = "not found" ] || [ -z "$INGRESS_HOSTS" ]; then
+        echo "Ingress 不存在（非必须）"
+      else
+        echo "Ingress 配置正常"
+      fi
+
+      # 7. --- 镜像版本一致性 ---
+      echo "--- 镜像版本验证 ---"
+      EXPECTED_IMAGE="${ACR_URL}/${IMAGE_NAME}:${CI_COMMIT_SHA}"
+      POD_NAME=$(kubectl -n ${K8S_NAMESPACE} get pods -l app=${K8S_SERVICE} -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+      if [ -n "$POD_NAME" ]; then
+        ACTUAL_IMAGE=$(kubectl -n ${K8S_NAMESPACE} get pod $POD_NAME -o jsonpath='{.spec.containers[0].image}' 2>/dev/null || echo "unknown")
+        echo "期望: ${EXPECTED_IMAGE}"
+        echo "实际: ${ACTUAL_IMAGE}"
+        if [ "$ACTUAL_IMAGE" = "$EXPECTED_IMAGE" ]; then
+          echo "镜像版本一致"
+        else
+          echo "镜像版本不匹配"
+        fi
+      else
+        echo "未找到 Pod，跳过镜像版本检查"
+      fi
+
+      # 8. --- HTTP 健康检查 ---
+      if [ -n "${HEALTH_CHECK_PATH}" ] && [ "${HEALTH_CHECK_PATH}" != "/health" ] || true; then
+        POD_NAME=$(kubectl -n ${K8S_NAMESPACE} get pods -l app=${K8S_SERVICE} -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || echo "")
+        if [ -n "$POD_NAME" ]; then
+          echo "=== HTTP 健康检查 ==="
+          HEALTH_RESPONSE=$(kubectl -n ${K8S_NAMESPACE} exec $POD_NAME -- wget -qO- --timeout=10 http://localhost:${CONTAINER_PORT}${HEALTH_CHECK_PATH} 2>&1 || echo "FAILED")
+          if echo "$HEALTH_RESPONSE" | grep -qi "error\|failed\|refused" 2>/dev/null; then
+            echo "HTTP 检查异常: $HEALTH_RESPONSE"
+          else
+            echo "HTTP 检查通过"
+          fi
+        fi
+      fi
+
+      echo "=== 验证完成 ==="

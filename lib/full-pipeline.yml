@@ -1,0 +1,13 @@
+include:
+  - local: 'lib/base.yml'
+  - local: 'lib/fault-tolerance.yml'
+  - local: 'lib/lint.yml'
+  - local: 'lib/test.yml'
+  - local: 'lib/security.yml'
+  - local: 'lib/build.yml'
+  - local: 'lib/deploy-test.yml'
+  - local: 'lib/verify-test.yml'
+  - local: 'lib/manual-gate.yml'
+  - local: 'lib/deploy-prod.yml'
+  - local: 'lib/verify-prod.yml'
+  - local: 'lib/rollback.yml'

@@ -1,0 +1,63 @@
+# ============================================================
+# Rollback 阶段 - 生产环境一键回滚
+# ============================================================
+
+rollback_prod:
+  stage: rollback
+  image:
+    name: bitnami/kubectl:latest
+    entrypoint: [""]
+  tags:
+    - git-runner-docker
+  allow_failure: false
+  timeout: 20 minutes
+  script:
+    - |
+      set -e
+      mkdir -p ~/.kube
+      decode_kubeconfig() {
+        local content="$1" tmp_file="/tmp/kubeconfig_$$.yaml"
+        if echo "$content" | base64 -d > "$tmp_file" 2>/dev/null; then
+          if head -5 "$tmp_file" | grep -q "apiVersion:\|kind:\|clusters:\|users:\|contexts:"; then
+            mv "$tmp_file" ~/.kube/config
+            echo "base64 解码成功"
+            return 0
+          fi
+        fi
+        rm -f "$tmp_file"
+        echo "$content" > ~/.kube/config
+        echo "使用原始内容"
+      }
+      if [ -n "${KUBECONFIG_ENV_FILE}" ]; then
+        cp "${KUBECONFIG_ENV_FILE}" ~/.kube/config
+      elif [ -n "${KUBECONFIG_PROD}" ]; then
+        decode_kubeconfig "$KUBECONFIG_PROD"
+      elif [ -n "${KUBECONFIG}" ]; then
+        decode_kubeconfig "$KUBECONFIG"
+      else
+        echo "ERROR: 未找到 kubeconfig 变量"
+        exit 1
+      fi
+      chmod 600 ~/.kube/config
+      kubectl cluster-info || echo "WARNING: kubeconfig 可能无效"
+      echo "=== 生产环境一键回滚 ==="
+      echo "命名空间：${K8S_PROD_NAMESPACE}"
+      echo "服务名称：${K8S_SERVICE}"
+      PREV_REVISION=$(kubectl -n ${K8S_PROD_NAMESPACE} rollout history deployment/${K8S_SERVICE} 2>/dev/null | tail -2 | head -1 | awk '{print $1}')
+      if [ -n "$PREV_REVISION" ]; then
+        echo "回滚到上一个 revision: $PREV_REVISION"
+        kubectl -n ${K8S_PROD_NAMESPACE} rollout undo deployment/${K8S_SERVICE} --to-revision=${PREV_REVISION}
+      else
+        echo "未找到上一个 revision，执行默认回滚"
+        kubectl -n ${K8S_PROD_NAMESPACE} rollout undo deployment/${K8S_SERVICE}
+      fi
+      kubectl -n ${K8S_PROD_NAMESPACE} rollout status deployment/${K8S_SERVICE} --timeout=300s
+      CURRENT_IMAGE=$(kubectl -n ${K8S_PROD_NAMESPACE} get deployment/${K8S_SERVICE} -o jsonpath='{.spec.template.spec.containers[0].image}')
+      echo "回滚后镜像：$CURRENT_IMAGE"
+      echo "=== 回滚日志 ==="
+      kubectl -n ${K8S_PROD_NAMESPACE} logs -l app=${K8S_SERVICE} --tail=100 || true
+      kubectl -n ${K8S_PROD_NAMESPACE} get pods -l app=${K8S_SERVICE}
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: manual
+      allow_failure: false

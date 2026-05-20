@@ -1,0 +1,103 @@
+# ============================================================
+# CI/CD 模板 - 容错机制：Docker 预检 + 磁盘清理 + 依赖源切换
+# 参考 gitlab-ci-templates/common/fault-tolerance.yml
+# ============================================================
+
+include:
+  - local: 'lib/base.yml'
+
+.docker_precheck:
+  script:
+    - |
+      echo "=== Docker 预检 ==="
+      if ! docker info > /dev/null 2>&1; then
+        echo "错误: Docker 守护进程不可达"
+        exit 1
+      fi
+      echo "Docker 版本: $(docker version --format '{{.Server.Version}}')"
+      echo "存储驱动: $(docker info --format '{{.Driver}}')"
+      echo "Docker 预检通过"
+
+.disk_cleanup:
+  script:
+    - |
+      echo "=== 磁盘空间检查 ==="
+      DISK_USAGE=$(df / | tail -1 | awk '{print $5}' | tr -d '%')
+      echo "当前磁盘使用率: ${DISK_USAGE}%"
+      if [ "$DISK_USAGE" -gt "${DISK_CLEANUP_THRESHOLD:-85}" ]; then
+        echo "磁盘使用率超过 ${DISK_CLEANUP_THRESHOLD}%，执行清理..."
+        docker image prune -f 2>/dev/null || true
+        docker container prune -f 2>/dev/null || true
+        docker builder prune -f 2>/dev/null || true
+        rm -rf /tmp/* 2>/dev/null || true
+        DISK_USAGE_AFTER=$(df / | tail -1 | awk '{print $5}' | tr -d '%')
+        echo "清理后磁盘使用率: ${DISK_USAGE_AFTER}%"
+      else
+        echo "磁盘空间充足，无需清理"
+      fi
+
+.network_check:
+  script:
+    - |
+      echo "=== 网络连通性检查 ==="
+      echo "检查 GitLab API..."
+      if curl -sf --connect-timeout 10 "${CI_API_V4_URL:-https://gitlab.example.com}" > /dev/null 2>&1; then
+        echo "  GitLab API: 连通"
+      else
+        echo "  GitLab API: 不可达"
+      fi
+      echo "检查 ACR 仓库..."
+      if curl -sf --connect-timeout 10 "${ACR_REGISTRY:-jia-image-registry.cn-beijing.cr.aliyuncs.com}" > /dev/null 2>&1; then
+        echo "  ACR: 连通"
+      else
+        echo "  ACR: 不可达"
+      fi
+      echo "检查 pip 镜像源..."
+      if curl -sf --connect-timeout 10 "${PIP_MIRROR_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}" > /dev/null 2>&1; then
+        echo "  pip 主镜像: 连通"
+      else
+        echo "  pip 主镜像: 不可达，将使用备用源"
+      fi
+
+# 依赖源自动切换
+# pip_install_with_fallback: 主源(清华) -> 备用源(pypi.org)
+# npm_install_with_fallback: 主源(npmmirror) -> 备用源(npmjs)
+# maven_install_with_fallback: 主源(aliyun) -> 备用源(maven central)
+.deps_fallback:
+  script:
+    - |
+      # pip 依赖源容错
+      pip_install_with_fallback() {
+        echo "[容错] 尝试使用主 pip 镜像..."
+        if pip install -i "${PIP_MIRROR_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}" \
+          --trusted-host "${PIP_MIRROR_HOST:-pypi.tuna.tsinghua.edu.cn}" \
+          "$@" 2>&1; then
+          return 0
+        fi
+        echo "[警告] 主 pip 镜像失败，切换到 pypi.org..."
+        pip install "$@" 2>&1
+      }
+
+      # npm 依赖源容错
+      npm_install_with_fallback() {
+        echo "[容错] 尝试使用主 npm 镜像..."
+        if npm install --registry="${NPM_MIRROR_URL:-https://registry.npmmirror.com}" "$@" 2>&1; then
+          return 0
+        fi
+        echo "[警告] 主 npm 镜像失败，切换到 registry.npmjs.org..."
+        npm install "$@" 2>&1
+      }
+
+      # Maven 依赖源容错
+      maven_install_with_fallback() {
+        echo "[容错] 尝试使用主 Maven 镜像..."
+        if mvn -Dmaven.repo.mirror="${MAVEN_MIRROR_URL:-https://maven.aliyun.com/repository/public}" "$@" 2>&1; then
+          return 0
+        fi
+        echo "[警告] 主 Maven 镜像失败，切换到中央仓库..."
+        mvn -Dmaven.repo.mirror="https://repo.maven.apache.org/maven2" "$@" 2>&1
+      }
+
+.fault_tolerance:
+  before_script:
+    - echo "fault tolerance placeholders - not used by any job"

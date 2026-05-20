@@ -1,0 +1,22 @@
+# ============================================================
+# Manual-Gate 阶段 - 生产发布人工审核
+# 流水线在此暂停，等待人工确认
+# ============================================================
+
+manual_approval:
+  stage: manual-gate
+  image: alpine:latest
+  tags:
+    - git-runner-docker
+  timeout: 10 minutes
+  script:
+    - |
+      echo "=== 等待生产发布人工审核 ==="
+      echo "审核通过后，将自动部署到生产环境"
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: manual
+      allow_failure: false
+    - if: $CI_COMMIT_TAG =~ /^v/
+      when: manual
+      allow_failure: false

@@ -1,0 +1,63 @@
+# ============================================================
+# Verify-Test 阶段 - 测试环境验证
+# ============================================================
+
+verify_test_deployment:
+  stage: verify-test
+  image:
+    name: bitnami/kubectl:latest
+    entrypoint: [""]
+  tags:
+    - git-runner-docker
+  allow_failure: true
+  timeout: 10 minutes
+  variables:
+    K8S_NAMESPACE: ${K8S_TEST_NAMESPACE}
+  script:
+    - |
+      mkdir -p ~/.kube
+      decode_kubeconfig() {
+        local content="$1" tmp_file="/tmp/kubeconfig_$$.yaml"
+        if echo "$content" | base64 -d > "$tmp_file" 2>/dev/null; then
+          if head -5 "$tmp_file" | grep -q "apiVersion:\|kind:\|clusters:\|users:\|contexts:"; then
+            mv "$tmp_file" ~/.kube/config
+            echo "base64 解码成功"
+            return 0
+          fi
+        fi
+        rm -f "$tmp_file"
+        echo "$content" > ~/.kube/config
+        echo "使用原始内容"
+      }
+      if [ -n "${KUBECONFIG_ENV_FILE}" ]; then
+        cp "${KUBECONFIG_ENV_FILE}" ~/.kube/config
+      elif [ -n "${KUBECONFIG_TEST}" ]; then
+        decode_kubeconfig "$KUBECONFIG_TEST"
+      elif [ -n "${KUBECONFIG}" ]; then
+        decode_kubeconfig "$KUBECONFIG"
+      else
+        echo "ERROR: 未找到 kubeconfig 变量"
+        exit 1
+      fi
+      chmod 600 ~/.kube/config
+      kubectl cluster-info || echo "WARNING: kubeconfig 可能无效"
+      echo "=== 部署验证 ==="
+      echo "--- 副本状态 ---"
+      kubectl -n ${K8S_NAMESPACE} get deployment/${K8S_SERVICE} || true
+      echo "--- Pod 状态 ---"
+      kubectl -n ${K8S_NAMESPACE} get pods -l app=${K8S_SERVICE} -o wide || true
+      echo "--- 容器重启次数 ---"
+      kubectl -n ${K8S_NAMESPACE} get pods -l app=${K8S_SERVICE} -o jsonpath='{range .items[*]}{.metadata.name}: {.status.containerStatuses[0].restartCount}{"\n"}{end}' 2>/dev/null || true
+      if [ -n "${VERIFY_SCRIPT}" ]; then
+        echo "=== 自定义验证 ==="
+        eval "${VERIFY_SCRIPT}" || true
+      fi
+  rules:
+    - if: $CI_COMMIT_BRANCH == "dev"
+      when: on_success
+    - if: $CI_COMMIT_BRANCH == "test"
+      when: on_success
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: on_success
+  needs:
+    - deploy_to_test

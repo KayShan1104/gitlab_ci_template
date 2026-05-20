@@ -1,0 +1,51 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ${K8S_SERVICE}
+  namespace: ${K8S_NAMESPACE}
+  labels:
+    app: ${K8S_SERVICE}
+spec:
+  replicas: ${REPLICAS}
+  selector:
+    matchLabels:
+      app: ${K8S_SERVICE}
+  template:
+    metadata:
+      labels:
+        app: ${K8S_SERVICE}
+    spec:
+      containers:
+        - name: api
+          image: ${ACR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
+          ports:
+            - containerPort: ${CONTAINER_PORT}
+              name: http
+          env:
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: LOG_LEVEL
+              value: "${LOG_LEVEL}"
+          resources:
+            requests:
+              cpu: "${CPU_REQUEST}"
+              memory: "${MEMORY_REQUEST}"
+            limits:
+              cpu: "${CPU_LIMIT}"
+              memory: "${MEMORY_LIMIT}"
+          livenessProbe:
+            httpGet:
+              path: ${HEALTH_CHECK_PATH}
+              port: ${CONTAINER_PORT}
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: ${HEALTH_CHECK_PATH}
+              port: ${CONTAINER_PORT}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3

@@ -1,0 +1,99 @@
+# ============================================================
+# Build 阶段 - Docker 镜像构建 + ACR 推送
+# 使用 docker:27.0 镜像，通过 Runner 挂载的 Docker socket 构建
+# ============================================================
+
+build_image:
+  stage: build
+  image: docker:27.0
+  tags:
+    - git-runner-docker
+  timeout: 60 minutes
+  retry:
+    max: 2
+    when:
+      - runner_system_failure
+      - stuck_or_timeout_failure
+      - api_failure
+      - unknown_failure
+      - job_execution_timeout
+      - scheduler_failure
+  before_script:
+    - |
+      echo "=== 登录 ACR 仓库 ==="
+      for i in 1 2 3; do
+        echo "尝试登录 ($i/3)..."
+        if echo "$ACR_PASSWORD" | docker login --username "$ACR_USERNAME" --password-stdin "$ACR_REGISTRY" 2>&1; then
+          echo "登录成功"; break
+        fi
+        if [ "$i" -lt 3 ]; then echo "登录失败，等待 5s 后重试..."; sleep 5
+        else echo "错误: ACR 登录失败，已重试 3 次"; exit 1; fi
+      done
+      echo "=== 网络诊断 ==="
+      echo "Runner IP: $(curl -s --max-time 5 ifconfig.me 2>/dev/null || echo 'unknown')"
+      echo "ACR DNS: $(nslookup $(echo "$ACR_REGISTRY" | cut -d/ -f1) 2>/dev/null | head -5 || echo 'unresolved')"
+      ping -c 2 -W 3 "$ACR_REGISTRY" 2>/dev/null || echo "ping 不可达 (可能已禁用 ICMP)"
+      if [ "${ACR_CREATE_REPO:-true}" != "true" ]; then
+        echo "ACR_CREATE_REPO=false，跳过"
+      elif [ -z "${ALIYUN_AK:-}" ] || [ -z "${ALIYUN_AS:-}" ] || [ -z "${ACR_REPO_NAME:-}" ]; then
+        echo "跳过 ACR 仓库创建"
+      else
+        echo "=== ACR 仓库: ${ACR_NAMESPACE:-jia_new}/${ACR_REPO_NAME} ==="
+        acr_api_request() {
+          local ak="$1" as_="$2" region="$3" action="$4" ns="$5" repo="$6" extra_params="${7:-}"
+          local timestamp nonce base_params sorted_query encoded_query string_to_sign signature url
+          timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          nonce=$(od -x /dev/urandom | head -1 | awk '{print $2$3$4$5}' 2>/dev/null || echo "acr-$$")
+          base_params="Action=${action}&AccessKeyId=${ak}&Format=JSON&RegionId=${region}&RepoName=${repo}&RepoNamespaceName=${ns}&SignatureMethod=HMAC-SHA1&SignatureNonce=${nonce}&SignatureVersion=1.0&Timestamp=${timestamp}&Version=2018-12-01${extra_params:+&}${extra_params}"
+          sorted_query=$(echo "$base_params" | tr '&' '\n' | sort | tr '\n' '&' | sed 's/&$//')
+          encoded_query=$(echo -n "$sorted_query" | sed 's/+/ %2B/g; s/\//%2F/g; s/=/ %3D/g; s/&/%26/g')
+          string_to_sign="GET&%2F&${encoded_query}"
+          signature=$(echo -n "$string_to_sign" | openssl dgst -sha1 -hmac "${as_}&" -binary | openssl base64)
+          url="https://cr.${region}.aliyuncs.com/?${sorted_query}&Signature=$(echo -n "$signature" | sed 's/+/%2B/g; s/\//%2F/g; s/=/%3D/g')"
+          curl -s --max-time 15 "$url" 2>/dev/null || echo ""
+        }
+        get_resp=$(acr_api_request "${ALIYUN_AK}" "${ALIYUN_AS}" "${ACR_REGION:-cn-beijing}" "GetRepository" "${ACR_NAMESPACE:-jia_new}" "${ACR_REPO_NAME}")
+        if [ -n "$get_resp" ] && echo "$get_resp" | grep -q '"Code".*success'; then
+          echo "仓库已存在"
+        else
+          create_resp=$(acr_api_request "${ALIYUN_AK}" "${ALIYUN_AS}" "${ACR_REGION:-cn-beijing}" "CreateRepository" "${ACR_NAMESPACE:-jia_new}" "${ACR_REPO_NAME}" "RepoType=PUBLIC&Summary=Auto-created+by+CI")
+          if [ -n "$create_resp" ] && (echo "$create_resp" | grep -q '"Code".*success' || echo "$create_resp" | grep -q '"RepoAlreadyExists"'); then
+            echo "ACR 仓库创建成功"
+          else
+            echo "警告: ACR 仓库创建失败"
+          fi
+        fi
+      fi
+  script:
+    - |
+      set -e
+      echo "=== 构建 Docker 镜像 ==="
+      export IMAGE_TAG="${CI_COMMIT_SHA}"
+      export FULL_IMAGE="${ACR_URL}/${IMAGE_NAME}:${IMAGE_TAG}"
+      echo "IMAGE_TAG=${IMAGE_TAG}"
+      echo "完整镜像: ${FULL_IMAGE}"
+      docker build -t "${FULL_IMAGE}" -f "${DOCKERFILE_PATH}" .
+      echo "=== 推送镜像到 ACR ==="
+      docker push "${FULL_IMAGE}"
+      echo "镜像推送完成：${FULL_IMAGE}"
+      echo "IMAGE_TAG=${IMAGE_TAG}" > build.env
+      echo "ACR_REGISTRY=${ACR_REGISTRY}" >> build.env
+      echo "IMAGE_NAME=${IMAGE_NAME}" >> build.env
+      echo "FULL_IMAGE=${FULL_IMAGE}" >> build.env
+  after_script:
+    - docker logout "$ACR_REGISTRY" 2>/dev/null || true
+  artifacts:
+    reports:
+      dotenv: build.env
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "dev"
+      when: always
+    - if: $CI_COMMIT_BRANCH == "test"
+      when: always
+    - if: $CI_COMMIT_TAG =~ /^v/
+      when: always
+    - when: never

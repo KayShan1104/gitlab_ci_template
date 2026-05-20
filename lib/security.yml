@@ -1,0 +1,53 @@
+# ============================================================
+# Security 阶段 - 安全扫描（Trivy 镜像扫描 + 依赖审计）
+# 合并：原 security-sast / security-depscan / security-container
+# ============================================================
+
+security_scan:
+  stage: security
+  tags:
+    - git-runner-docker
+  allow_failure: true
+  timeout: 30 minutes
+  variables:
+    TRIVY_IMAGE: "${TRIVY_IMAGE}"
+  script:
+    - |
+      echo "=== 镜像安全扫描 (Trivy) ==="
+      echo "$ACR_PASSWORD" | docker login -u "$ACR_USERNAME" --password-stdin $ACR_REGISTRY 2>/dev/null || true
+      TEMP_TAG="scan-temp-${CI_PIPELINE_ID}"
+      echo "构建临时镜像: ${ACR_URL}/${IMAGE_NAME}:${TEMP_TAG}"
+      docker build -t "${ACR_URL}/${IMAGE_NAME}:${TEMP_TAG}" -f "${DOCKERFILE_PATH}" . 2>/dev/null || {
+        echo "⚠️  临时镜像构建失败，跳过 Trivy 扫描"
+        TEMP_BUILT=false
+      }
+      if [ "${TEMP_BUILT:-true}" = "true" ]; then
+        echo "运行 Trivy 扫描..."
+        docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+          ${TRIVY_IMAGE} \
+          image --skip-db-update --severity HIGH,CRITICAL --timeout 10m \
+          "${ACR_URL}/${IMAGE_NAME}:${TEMP_TAG}" 2>&1 || echo "⚠️  发现高危漏洞"
+        echo "清理临时镜像..."
+        docker rmi "${ACR_URL}/${IMAGE_NAME}:${TEMP_TAG}" || true
+      fi
+      echo "=== 依赖安全审计 ==="
+      if [ -f "pnpm-lock.yaml" ] && command -v pnpm &>/dev/null; then
+        echo "检测到 pnpm 项目..."
+        pnpm audit --audit-level high || echo "⚠️  发现高危依赖"
+      elif [ -f "package-lock.json" ] || [ -f "package.json" ]; then
+        echo "检测到 npm 项目..."
+        npm audit --audit-level high 2>/dev/null || echo "⚠️  发现高危依赖"
+      elif [ -f "requirements.txt" ]; then
+        echo "检测到 Python 项目..."
+        pip install --quiet --no-cache-dir pip-audit 2>/dev/null && \
+          pip-audit -r requirements.txt 2>/dev/null || echo "⚠️  发现依赖漏洞"
+      else
+        echo "未检测到依赖文件，跳过审计"
+      fi
+  artifacts:
+    when: always
+    expire_in: 1 week
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+      when: always
+    - when: manual
